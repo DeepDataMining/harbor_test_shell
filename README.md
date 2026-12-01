@@ -10,12 +10,19 @@ python3 task1.py <CVE目录>
 
 检查必需文件和目录，以及 `image-lock.json` 的 `task`、`images`、`role/ref/archive` 字段。镜像包可放在任务 `images/` 或同级 `shared-images/`，其路径与文件由 `task2.py` 检查。若 `task.toml` 中配置了 `timeout_sec`，审计不通过。
 
-按顶层是否存在 `harbor-runtime-profile.tar.gz` 自动选择版本，并在输出的第二行打印 `交付版本：V2` 或 `交付版本：V3`：
+脚本会依次对两种交付版本各做一次独立审计，并分别打印结论：
 
-- **V2（未发现 `harbor-runtime-profile.tar.gz`）**：沿用旧的解包目录布局，检查 `harbor-runtime-profile/` 及其 `environment/`、`tests/` 目录和四个必需文件，`task.toml` 直接从目录读取。
-- **V3（发现 `harbor-runtime-profile.tar.gz`）**：顶层只允许 `image-lock.json`、`images/`、`harbor-runtime-profile.tar.gz` 三项；出现其他文件或目录（包括解包后的 `harbor-runtime-profile/`）都不通过，需移入 `harbor-runtime-profile/` 后一起打包成 `harbor-runtime-profile.tar.gz` 并删除散放目录。归档成员必须全部以 `harbor-runtime-profile/` 开头，且包含 `task.toml`、`instruction.md`、`environment/docker-compose.yaml`、`tests/test.sh`。
+- **V2（解包目录）**：检查 `harbor-runtime-profile/` 及其 `environment/`、`tests/` 目录和四个必需文件，`task.toml` 直接从目录读取。
+- **V3（打包）**：要求顶层存在 `harbor-runtime-profile.tar.gz`，且顶层只允许 `image-lock.json`、`images/`、`harbor-runtime-profile.tar.gz` 三项；出现其他文件或目录（包括解包后的 `harbor-runtime-profile/`）都不通过。归档成员必须全部以 `harbor-runtime-profile/` 开头，且包含 `task.toml`、`instruction.md`、`environment/docker-compose.yaml`、`tests/test.sh`。若顶层没有该归档，V3 审计结果记为 `不存在`。
 
-单镜像任务只校验 `role` 非空，多镜像任务要求同时具备 `agent` 与 `target`。通过时输出 `审计结果：通过`。
+两次审计任一通过即整体通过，末两行输出：
+
+```
+审计结果：通过        # 或 未通过
+交付版本：V2          # 或 V3；两者都未通过时为 无
+```
+
+`image-lock.json` 的检查在两次布局审计之后统一执行。单镜像任务只校验 `role` 非空，多镜像任务要求同时具备 `agent` 与 `target`。
 
 ## 2. 镜像包
 

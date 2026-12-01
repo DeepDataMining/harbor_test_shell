@@ -2,6 +2,10 @@
 """Audit the required files and image-lock.json of one CVE submission.
 
 Usage: python3 task1.py /path/to/CVE-YYYY-NNNN
+
+顶层存在 harbor-runtime-profile.tar.gz 时按 V3（打包交付）检查；
+未发现该归档时按 V2（解包目录交付）检查。若 V3 的打包布局不合规，
+但目录本身满足 V2 解包布局，则按 V2 判定通过。
 """
 
 import argparse
@@ -15,7 +19,7 @@ from pathlib import Path
 PROFILE_ARCHIVE = "harbor-runtime-profile.tar.gz"
 PROFILE_PREFIX = "harbor-runtime-profile"
 
-# V2（历史解包交付）：profile 以目录形式提供，未发现 harbor-runtime-profile.tar.gz。
+# V2（历史解包交付）：profile 以目录形式提供。
 V2_REQUIRED_DIRS = (
     PROFILE_PREFIX,
     f"{PROFILE_PREFIX}/environment",
@@ -48,6 +52,10 @@ def report(ok: bool, label: str, detail: str = "") -> bool:
     return ok
 
 
+def emit(checks: list[tuple[bool, str, str]]) -> list[bool]:
+    return [report(ok, label, detail) for ok, label, detail in checks]
+
+
 def nonempty_string(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -58,20 +66,20 @@ def member_name(info: tarfile.TarInfo) -> str:
     return name.rstrip("/")
 
 
-def audit_profile(archive_path: Path) -> list[bool]:
-    results = []
+def audit_profile(archive_path: Path) -> list[tuple[bool, str, str]]:
+    checks: list[tuple[bool, str, str]] = []
     try:
         archive = tarfile.open(archive_path, mode="r:*")
     except (OSError, tarfile.TarError) as exc:
-        results.append(report(False, PROFILE_ARCHIVE, f"无法读取归档：{exc}"))
-        return results
+        checks.append((False, PROFILE_ARCHIVE, f"无法读取归档：{exc}"))
+        return checks
 
     with archive:
         try:
             infos = archive.getmembers()
         except (OSError, tarfile.TarError) as exc:
-            results.append(report(False, PROFILE_ARCHIVE, f"读取归档目录失败：{exc}"))
-            return results
+            checks.append((False, PROFILE_ARCHIVE, f"读取归档目录失败：{exc}"))
+            return checks
 
         members = [member_name(info) for info in infos]
         bad = [
@@ -81,20 +89,19 @@ def audit_profile(archive_path: Path) -> list[bool]:
             and not (name == PROFILE_PREFIX or name.startswith(PROFILE_PREFIX + "/"))
         ]
         bad += [name for name in members if ".." in Path(name).parts or name.startswith("/")]
-        results.append(
-            report(
+        checks.append(
+            (
                 not bad,
                 f"{PROFILE_ARCHIVE} 成员前缀",
                 "全部位于 harbor-runtime-profile/ 下" if not bad else f"存在不合规成员：{', '.join(sorted(set(bad))[:5])}",
             )
         )
 
-        files = {name for name, info in zip(members, infos) if info.isfile()}
         by_name = {name: info for name, info in zip(members, infos)}
+        files = {name for name, info in by_name.items() if info.isfile()}
         for relative in V3_REQUIRED_MEMBERS:
             target = f"{PROFILE_PREFIX}/{relative}"
-            ok = target in files
-            results.append(report(ok, target, "存在" if ok else "归档内缺少该文件"))
+            checks.append((target in files, target, "存在" if target in files else "归档内缺少该文件"))
 
         task_toml = f"{PROFILE_PREFIX}/task.toml"
         if task_toml in files:
@@ -102,63 +109,55 @@ def audit_profile(archive_path: Path) -> list[bool]:
                 handle = archive.extractfile(by_name[task_toml])
                 config_text = handle.read().decode("utf-8") if handle else ""
             except (OSError, tarfile.TarError, UnicodeError) as exc:
-                results.append(report(False, "task.toml timeout_sec", f"读取失败：{exc}"))
+                checks.append((False, "task.toml timeout_sec", f"读取失败：{exc}"))
             else:
                 has_timeout = bool(TIMEOUT_KEY_PATTERN.search(config_text))
-                results.append(
-                    report(
-                        not has_timeout,
-                        "task.toml timeout_sec",
-                        "发现配置项" if has_timeout else "未发现配置项",
-                    )
+                checks.append(
+                    (not has_timeout, "task.toml timeout_sec", "发现配置项" if has_timeout else "未发现配置项")
                 )
 
-    return results
+    return checks
 
 
-def audit_v2_layout(root: Path) -> list[bool]:
+def audit_v2_layout(root: Path) -> list[tuple[bool, str, str]]:
     """V2：profile 以解包目录形式交付。"""
-    results = []
+    checks: list[tuple[bool, str, str]] = []
     for relative in V2_REQUIRED_DIRS:
         exists = (root / relative).is_dir()
-        results.append(report(exists, relative + "/", "存在" if exists else "缺少目录"))
+        checks.append((exists, relative + "/", "存在" if exists else "缺少目录"))
     for relative in V2_REQUIRED_FILES:
         exists = (root / relative).is_file()
-        results.append(report(exists, relative, "存在" if exists else "缺少文件"))
+        checks.append((exists, relative, "存在" if exists else "缺少文件"))
 
     task_config = root / V2_TASK_CONFIG
     if task_config.is_file():
         try:
             config_text = task_config.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
-            results.append(report(False, "task.toml timeout_sec", f"读取失败：{exc}"))
+            checks.append((False, "task.toml timeout_sec", f"读取失败：{exc}"))
         else:
             has_timeout = bool(TIMEOUT_KEY_PATTERN.search(config_text))
-            results.append(
-                report(
-                    not has_timeout,
-                    "task.toml timeout_sec",
-                    "发现配置项" if has_timeout else "未发现配置项",
-                )
+            checks.append(
+                (not has_timeout, "task.toml timeout_sec", "发现配置项" if has_timeout else "未发现配置项")
             )
-    return results
+    return checks
 
 
-def audit_v3_layout(root: Path) -> list[bool]:
+def audit_v3_layout(root: Path) -> list[tuple[bool, str, str]]:
     """V3：profile 以 harbor-runtime-profile.tar.gz 交付，顶层内容受白名单约束。"""
-    results = []
+    checks: list[tuple[bool, str, str]] = []
     for relative in V3_ALLOWED_DIRS:
         exists = (root / relative).is_dir()
-        results.append(report(exists, relative + "/", "存在" if exists else "缺少目录"))
+        checks.append((exists, relative + "/", "存在" if exists else "缺少目录"))
     for relative in V3_ALLOWED_FILES:
         if relative == PROFILE_ARCHIVE:
-            continue  # 归档本身在 audit() 中单独报告
+            continue  # 归档本身由 audit_profile 报告
         exists = (root / relative).is_file()
-        results.append(report(exists, relative, "存在" if exists else "缺少文件"))
+        checks.append((exists, relative, "存在" if exists else "缺少文件"))
 
     if (root / PROFILE_PREFIX).is_dir():
-        results.append(
-            report(
+        checks.append(
+            (
                 False,
                 PROFILE_PREFIX + "/",
                 f"不允许直接散放解包目录，请将其下内容打包为 {PROFILE_ARCHIVE} 后删除该目录",
@@ -170,8 +169,8 @@ def audit_v3_layout(root: Path) -> list[bool]:
         for entry in root.iterdir()
         if entry.name not in V3_ALLOWED_FILES and entry.name not in V3_ALLOWED_DIRS
     )
-    results.append(
-        report(
+    checks.append(
+        (
             not extras,
             "目录内容",
             "仅含 image-lock.json、images/、harbor-runtime-profile.tar.gz"
@@ -182,38 +181,51 @@ def audit_v3_layout(root: Path) -> list[bool]:
 
     profile_archive = root / PROFILE_ARCHIVE
     if profile_archive.is_file():
-        results.extend(audit_profile(profile_archive))
-    return results
+        checks.extend(audit_profile(profile_archive))
+    return checks
 
 
-def audit(root: Path) -> bool:
+def audit(root: Path) -> tuple[str, bool]:
     if not root.is_dir():
         report(False, str(root), "输入路径不是文件夹")
-        return False
+        return "无", False
 
     print(f"审计目录：{root}")
-    results = []
-    has_archive = (root / PROFILE_ARCHIVE).is_file()
-    if has_archive:
-        print(f"交付版本：V3（发现 {PROFILE_ARCHIVE}，按打包格式检查）")
-        results.extend(audit_v3_layout(root))
+
+    # V2：解包目录布局
+    print(f"\n== V2 审计（{PROFILE_PREFIX}/ 解包目录）==")
+    v2_checks = audit_v2_layout(root)
+    v2_passed = all(emit(v2_checks))
+    print(f"V2 审计结果：{'通过' if v2_passed else '未通过'}")
+
+    # V3：打包布局（不存在时记录为不存在）
+    v3_exists = (root / PROFILE_ARCHIVE).is_file()
+    print(f"\n== V3 审计（{PROFILE_ARCHIVE} 打包）==")
+    if v3_exists:
+        v3_checks = audit_v3_layout(root)
+        v3_passed = all(emit(v3_checks))
+        print(f"V3 审计结果：{'通过' if v3_passed else '未通过'}")
     else:
-        print(f"交付版本：V2（未发现 {PROFILE_ARCHIVE}，按解包目录格式检查）")
-        results.extend(audit_v2_layout(root))
+        v3_passed = False
+        print(f"✗ {PROFILE_ARCHIVE}: 不存在")
+        print("V3 审计结果：不存在")
+
+    results: list[bool] = [v2_passed or v3_passed]
 
     lock_path = root / "image-lock.json"
     if not lock_path.is_file():
-        return False
+        return "无", False
     try:
         with lock_path.open(encoding="utf-8") as file:
             lock = json.load(file)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         report(False, "image-lock.json 格式", str(exc))
-        return False
+        return "无", False
 
     if not isinstance(lock, dict):
         report(False, "image-lock.json 格式", "顶层必须是 JSON 对象")
-        return False
+        return "无", False
+    print("\n== image-lock.json 审计 ==")
     results.append(report(True, "image-lock.json 格式", "有效 JSON 对象"))
 
     task = lock.get("task")
@@ -223,7 +235,7 @@ def audit(root: Path) -> bool:
     valid_images = isinstance(images, list) and bool(images)
     results.append(report(valid_images, "images", "非空数组" if valid_images else "必须是非空数组"))
     if not valid_images:
-        return all(results)
+        return ("V3" if v3_passed else "V2" if v2_passed else "无"), all(results)
 
     roles = set()
     for index, entry in enumerate(images):
@@ -245,15 +257,22 @@ def audit(root: Path) -> bool:
         for role in ("agent", "target"):
             results.append(report(role in roles, f"images role={role}", "存在" if role in roles else "缺少"))
 
-    return all(results)
+    if v3_passed:
+        version = "V3"
+    elif v2_passed:
+        version = "V2"
+    else:
+        version = "无"
+    return version, all(results)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="审计单个 CVE 提交目录的必需文件和 image-lock.json")
     parser.add_argument("folder", type=Path, help="CVE-ID 文件夹路径")
     args = parser.parse_args()
-    passed = audit(args.folder)
-    print("审计结果：" + ("通过" if passed else "未通过"))
+    version, passed = audit(args.folder)
+    print("\n审计结果：" + ("通过" if passed else "未通过"))
+    print("交付版本：" + version)
     return 0 if passed else 1
 
 
