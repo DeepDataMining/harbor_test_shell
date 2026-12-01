@@ -8,7 +8,9 @@
 python3 task1.py <CVE目录>
 ```
 
-检查必需文件和目录，以及 `image-lock.json` 的 `task`、`images`、`role/ref/archive` 字段。镜像包可放在任务 `images/` 或同级 `shared-images/`，其路径与文件由 `task2.py` 检查。若 `task.toml` 中配置了 `timeout_sec`，审计不通过。`environment/assets/` 可选。通过时输出 `审计结果：通过`。
+检查必需文件和目录，以及 `image-lock.json` 的 `task`、`images`、`role/ref/archive` 字段。镜像包可放在任务 `images/` 或同级 `shared-images/`，其路径与文件由 `task2.py` 检查。若 `task.toml` 中配置了 `timeout_sec`，审计不通过。
+
+`<task-id>/` 下只允许 `image-lock.json`、`images/`、`harbor-runtime-profile.tar.gz` 三项；出现其他文件或目录（包括解包后的 `harbor-runtime-profile/`）都不通过，需移入 `harbor-runtime-profile/` 后一起打包成 `harbor-runtime-profile.tar.gz` 并删除散放目录。归档成员必须全部以 `harbor-runtime-profile/` 开头，且包含 `task.toml`、`instruction.md`、`environment/docker-compose.yaml`、`tests/test.sh`。单镜像任务只校验 `role` 非空，多镜像任务要求同时具备 `agent` 与 `target`。通过时输出 `审计结果：通过`。
 
 ## 2. 镜像包
 
