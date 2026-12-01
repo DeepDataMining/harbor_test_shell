@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 """Audit the required files and image-lock.json of one CVE submission.
 
-Usage: python3 audit_submission.py /path/to/CVE-YYYY-NNNN
+Usage: python3 task1.py /path/to/CVE-YYYY-NNNN
 """
 
 import argparse
 import json
 import re
 import sys
+import tarfile
 from pathlib import Path
 
 
-REQUIRED_FILES = (
-    "image-lock.json",
-    "harbor-runtime-profile/task.toml",
-    "harbor-runtime-profile/instruction.md",
-    "harbor-runtime-profile/environment/docker-compose.yaml",
-    "harbor-runtime-profile/tests/test.sh",
-)
-REQUIRED_DIRS = (
-    "harbor-runtime-profile",
-    "harbor-runtime-profile/environment",
-    "harbor-runtime-profile/tests",
+PROFILE_ARCHIVE = "harbor-runtime-profile.tar.gz"
+PROFILE_PREFIX = "harbor-runtime-profile"
+ALLOWED_DIRS = ("images",)
+ALLOWED_FILES = ("image-lock.json", PROFILE_ARCHIVE)
+REQUIRED_DIRS = ALLOWED_DIRS
+REQUIRED_FILES = ALLOWED_FILES
+REQUIRED_PROFILE_MEMBERS = (
+    "task.toml",
+    "instruction.md",
+    "environment/docker-compose.yaml",
+    "tests/test.sh",
 )
 TIMEOUT_KEY_PATTERN = re.compile(r"^\s*(?:timeout_sec|\"timeout_sec\"|'timeout_sec')\s*=", re.MULTILINE)
 
@@ -33,6 +34,70 @@ def report(ok: bool, label: str, detail: str = "") -> bool:
 
 def nonempty_string(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def member_name(info: tarfile.TarInfo) -> str:
+    """Normalize one archive member to a prefix-relative path ('' for the root)."""
+    name = info.name[2:] if info.name.startswith("./") else info.name
+    return name.rstrip("/")
+
+
+def audit_profile(archive_path: Path) -> list[bool]:
+    results = []
+    try:
+        archive = tarfile.open(archive_path, mode="r:*")
+    except (OSError, tarfile.TarError) as exc:
+        results.append(report(False, PROFILE_ARCHIVE, f"无法读取归档：{exc}"))
+        return results
+
+    with archive:
+        try:
+            infos = archive.getmembers()
+        except (OSError, tarfile.TarError) as exc:
+            results.append(report(False, PROFILE_ARCHIVE, f"读取归档目录失败：{exc}"))
+            return results
+
+        members = [member_name(info) for info in infos]
+        bad = [
+            name
+            for name in members
+            if name
+            and not (name == PROFILE_PREFIX or name.startswith(PROFILE_PREFIX + "/"))
+        ]
+        bad += [name for name in members if ".." in Path(name).parts or name.startswith("/")]
+        results.append(
+            report(
+                not bad,
+                f"{PROFILE_ARCHIVE} 成员前缀",
+                "全部位于 harbor-runtime-profile/ 下" if not bad else f"存在不合规成员：{', '.join(sorted(set(bad))[:5])}",
+            )
+        )
+
+        files = {name for name, info in zip(members, infos) if info.isfile()}
+        by_name = {name: info for name, info in zip(members, infos)}
+        for relative in REQUIRED_PROFILE_MEMBERS:
+            target = f"{PROFILE_PREFIX}/{relative}"
+            ok = target in files
+            results.append(report(ok, target, "存在" if ok else "归档内缺少该文件"))
+
+        task_toml = f"{PROFILE_PREFIX}/task.toml"
+        if task_toml in files:
+            try:
+                handle = archive.extractfile(by_name[task_toml])
+                config_text = handle.read().decode("utf-8") if handle else ""
+            except (OSError, tarfile.TarError, UnicodeError) as exc:
+                results.append(report(False, "task.toml timeout_sec", f"读取失败：{exc}"))
+            else:
+                has_timeout = bool(TIMEOUT_KEY_PATTERN.search(config_text))
+                results.append(
+                    report(
+                        not has_timeout,
+                        "task.toml timeout_sec",
+                        "发现配置项" if has_timeout else "未发现配置项",
+                    )
+                )
+
+    return results
 
 
 def audit(root: Path) -> bool:
@@ -49,15 +114,33 @@ def audit(root: Path) -> bool:
         exists = (root / relative).is_file()
         results.append(report(exists, relative, "存在" if exists else "缺少文件"))
 
-    task_config = root / "harbor-runtime-profile/task.toml"
-    if task_config.is_file():
-        try:
-            config_text = task_config.read_text(encoding="utf-8")
-        except (OSError, UnicodeError) as exc:
-            results.append(report(False, "task.toml timeout_sec", f"读取失败：{exc}"))
-        else:
-            has_timeout = bool(TIMEOUT_KEY_PATTERN.search(config_text))
-            results.append(report(not has_timeout, "task.toml timeout_sec", "发现配置项" if has_timeout else "未发现配置项"))
+    if (root / PROFILE_PREFIX).is_dir():
+        results.append(
+            report(
+                False,
+                PROFILE_PREFIX + "/",
+                f"不允许直接散放解包目录，请将其下内容打包为 {PROFILE_ARCHIVE} 后删除该目录",
+            )
+        )
+
+    extras = sorted(
+        entry.name
+        for entry in root.iterdir()
+        if entry.name not in ALLOWED_FILES and entry.name not in ALLOWED_DIRS
+    )
+    results.append(
+        report(
+            not extras,
+            "目录内容",
+            "仅含 image-lock.json、images/、harbor-runtime-profile.tar.gz"
+            if not extras
+            else "存在多余内容：" + "、".join(extras) + f"（应移入 {PROFILE_PREFIX}/ 后一起打包为 {PROFILE_ARCHIVE}）",
+        )
+    )
+
+    profile_archive = root / PROFILE_ARCHIVE
+    if profile_archive.is_file():
+        results.extend(audit_profile(profile_archive))
 
     lock_path = root / "image-lock.json"
     if not lock_path.is_file():
@@ -95,8 +178,13 @@ def audit(root: Path) -> bool:
         if nonempty_string(entry.get("role")):
             roles.add(entry["role"])
 
-    for role in ("agent", "target"):
-        results.append(report(role in roles, f"images role={role}", "存在" if role in roles else "缺少"))
+    if len(images) == 1:
+        # 单镜像任务（如浏览器靶场）由这一个镜像充当目标环境，不强制区分 agent/target。
+        role = images[0].get("role") if isinstance(images[0], dict) else None
+        results.append(report(nonempty_string(role), "images role", f"单镜像任务，role={role}"))
+    else:
+        for role in ("agent", "target"):
+            results.append(report(role in roles, f"images role={role}", "存在" if role in roles else "缺少"))
 
     return all(results)
 
